@@ -10,8 +10,8 @@ LEGACY=6385a0b1b0f5c61277cd181c14f06d803155cc33
 LAB_BASE=37e2fe1c7e3438f05ebc7f8f1fc53030feb675e3
 
 usage() {
-    echo "Usage: sh prepare.sh legacy|wake-corr-lab NEW_DIRECTORY [upstream-ref]" >&2
-    echo "An optional upstream-ref is supported only by legacy, for a new, untested port." >&2
+    echo "Usage: sh prepare.sh legacy|wake-corr-lab|wake-clean NEW_DIRECTORY [upstream-ref]" >&2
+    echo "An optional upstream-ref is supported by legacy and wake-clean, for a new, untested port." >&2
     exit 2
 }
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -20,7 +20,7 @@ profile=$1
 dest=$2
 ref=${3:-}
 case "$profile" in
-    legacy) ;;
+    legacy|wake-clean) ;;
     wake-corr-lab) [ -z "$ref" ] || usage ;;
     *) usage ;;
 esac
@@ -41,9 +41,12 @@ check_hash() {
     fi
     [ "$actual" = "$expected" ] || fail "Invalid patch checksum: $file"
 }
-if [ "$profile" = wake-corr-lab ]; then
+if [ "$profile" = wake-corr-lab ] || [ "$profile" = wake-clean ]; then
     check_hash 7791c1fd8aca134d9a56640509ece23a112372c5d3b01f7108ce9fc3b5937c3e "$KIT/patches/wake-levels-37e2fe1.patch"
     check_hash b31453d3a374e7e1b92dfb9fb17ce0e1d1056ad285424915729949177f4437f9 "$KIT/patches/wake-corr-37e2fe1.patch"
+fi
+if [ "$profile" = wake-clean ]; then
+    check_hash f7979172f654cb791981c0ed7169015dc9fd7c11e702af76bd7d247d53919ef4 "$KIT/patches/wake-clean-37e2fe1.patch"
 fi
 # mkdir, rather than mkdir -p here, ensures we never touch an existing checkout.
 mkdir -- "$dest"
@@ -94,13 +97,26 @@ case "$profile" in
             status=untested-port
         fi
         ;;
-    wake-corr-lab)
-        fetch_exact upstream "$LAB_BASE"
-        g checkout -q --detach "$LAB_BASE"
-        base=$LAB_BASE
+    wake-corr-lab|wake-clean)
+        if [ -z "$ref" ]; then
+            fetch_exact upstream "$LAB_BASE"
+            base=$LAB_BASE
+            status=known-source
+        else
+            # Fetch a selected upstream revision and tags for a traceable version.
+            # Applying cleanly is NOT a compatibility or hardware test.
+            g fetch --tags upstream "$ref"
+            base=$(g rev-parse 'FETCH_HEAD^{commit}')
+            status=untested-port
+        fi
+        g checkout -q --detach "$base"
         apply_checked "$KIT/patches/wake-levels-37e2fe1.patch"
         apply_checked "$KIT/patches/wake-corr-37e2fe1.patch"
-        status=diagnostic-only
+        if [ "$profile" = wake-clean ]; then
+            apply_checked "$KIT/patches/wake-clean-37e2fe1.patch"
+        else
+            status=diagnostic-only
+        fi
         ;;
 esac
 g diff --cached --check

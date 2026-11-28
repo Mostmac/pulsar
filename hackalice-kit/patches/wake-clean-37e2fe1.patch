@@ -1,0 +1,438 @@
+diff --git a/satellite/crates/pulsar-audio/src/frontend.rs b/satellite/crates/pulsar-audio/src/frontend.rs
+index 510b36a..06fb82b 100644
+--- a/satellite/crates/pulsar-audio/src/frontend.rs
++++ b/satellite/crates/pulsar-audio/src/frontend.rs
+@@ -175,6 +175,14 @@ impl FrontendHandle {
+             .store(pulsar_core::now_ms(), Relaxed);
+     }
+ 
++    /// Mark only an actual explicit activation cue, not a silent follow-up.
++    pub fn mark_wake_clean(&self, active: bool) {
++        self.inner.shared.wake_clean_ms.store(
++            if active { pulsar_core::now_ms() } else { -1 },
++            Relaxed,
++        );
++    }
++
+     /// Смена модели wake word (поток обработки применяет её перед следующим чанком); итог
+     /// приходит событием [`FrontendEvent::WakeModel`] с возвращённым id. Новый запрос до
+     /// применения вытесняет прежний; пустой путь отменяет ожидающий запрос, события нет.
+@@ -278,6 +286,7 @@ struct Shared {
+     command_offset_ms: AtomicI32,
+     mic_gain_db: AtomicU32,
+     wake_levels_ms: AtomicI64,
++    wake_clean_ms: AtomicI64,
+     music: AtomicBool,
+     pending_model: Mutex<Option<(ModelId, PathBuf)>>,
+     next_model: AtomicU64,
+@@ -302,6 +311,7 @@ impl Shared {
+             command_offset_ms: AtomicI32::new(0),
+             mic_gain_db: AtomicU32::new(0),
+             wake_levels_ms: AtomicI64::new(-1),
++            wake_clean_ms: AtomicI64::new(-1),
+             music: AtomicBool::new(false),
+             pending_model: Mutex::new(None),
+             next_model: AtomicU64::new(1),
+@@ -945,6 +955,7 @@ fn processing(
+     let mut gain = db_to_gain(gain_db);
+     let wake_levels = crate::wake_levels::WakeLevels::from_env(model);
+     let mut wake_corr = crate::wake_corr::WakeCorr::from_env(model);
++    let mut wake_clean = crate::wake_clean::WakeClean::from_env(model);
+ 
+     while shared.running() {
+         let pending = lock(&shared.pending_model).take();
+@@ -991,6 +1002,9 @@ fn processing(
+             let _ = tx.send(FrontendEvent::Music(mf));
+         }
+         if ring.start_epoch(epoch) {
++            if let Some(clean) = &mut wake_clean {
++                clean.reset();
++            }
+             level_hist.values.fill(0.0);
+             level_hist.pos = 0;
+             level_hist.used = 0;
+@@ -1002,6 +1016,9 @@ fn processing(
+             mics.fill(0.0);
+         }
+         if !eng.process(&mics, &spk) {
++            if let Some(clean) = &mut wake_clean {
++                clean.reset();
++            }
+             ring.clear();
+             continue;
+         }
+@@ -1033,14 +1050,24 @@ fn processing(
+         // the event, and the chunks in between continue the pre-roll. `wake_pending` is read
+         // first: its Acquire pairs with `wake_handled`, after the owner's `set_streaming(true)`.
+         match omni {
+-            Some(d) => {
++            Some(raw) => {
++                let d = if let Some(clean) = &mut wake_clean {
++                    clean.process(
++                        shared.wake_clean_ms.load(Relaxed),
++                        pulsar_core::now_ms(),
++                        shared.dropped_frames.load(Relaxed),
++                        &spk, raw,
++                    )
++                } else {
++                    raw
++                };
+                 if let Some(slot) = ring.push(d, gain) {
+                     if let Some(diag) = &mut wake_corr {
+                         diag.observe(
+                             shared.wake_levels_ms.load(Relaxed),
+                             shared.chunks.load(Relaxed),
+                             &spk,
+-                            d,
++                            raw,
+                         );
+                     }
+                     if let Some(diag) = &wake_levels {
+@@ -1063,7 +1090,12 @@ fn processing(
+                     }
+                 }
+             }
+-            None => ring.clear(),
++            None => {
++                if let Some(clean) = &mut wake_clean {
++                    clean.reset();
++                }
++                ring.clear();
++            }
+         }
+ 
+         let hits = eng.feed_wake();
+diff --git a/satellite/crates/pulsar-audio/src/lib.rs b/satellite/crates/pulsar-audio/src/lib.rs
+index 54210e5..b9e6be8 100644
+--- a/satellite/crates/pulsar-audio/src/lib.rs
++++ b/satellite/crates/pulsar-audio/src/lib.rs
+@@ -9,6 +9,7 @@
+ pub mod engine;
+ mod frontend;
+ mod spectrum;
++mod wake_clean;
+ mod wake_corr;
+ mod wake_levels;
+ 
+diff --git a/satellite/crates/pulsar-audio/src/wake_clean.rs b/satellite/crates/pulsar-audio/src/wake_clean.rs
+new file mode 100644
+index 0000000..bb17d0b
+--- /dev/null
++++ b/satellite/crates/pulsar-audio/src/wake_clean.rs
+@@ -0,0 +1,301 @@
++//! Experimental, opt-in residual wake-cue cancellation for Station 2.
++//! Uses only causal speaker reference samples. No muting, no dropped samples,
++//! no modification to VQE, spotter, or the wake-word anchor.
++use pulsar_core::model::Model;
++
++const N: usize = 512; // 32 ms, 16 kHz
++const HISTORY: usize = 3200; // 200 ms at 16 kHz
++const LEN: usize = HISTORY + N;
++const DS: usize = 4;
++const WINDOW_MS: i64 = 900;
++const MIN_REF: f32 = 0.003; // -50.5 dBFS
++const MIN_OMNI: f32 = 0.001; // -60 dBFS
++const MIN_RHO: f32 = 0.86;
++const MIN_HALF_RHO: f32 = 0.75;
++const MAX_GAIN: f32 = 1.0;
++const EDGE: usize = 8;
++
++pub(crate) struct WakeClean {
++    mark: i64,
++    dropped: u64,
++    history: [f32; LEN],
++    coarse_ref: [f32; LEN / DS],
++    coarse_y: [f32; N / DS],
++    cleaned: [f32; N],
++    seen: usize,
++    peak_ref: f32,
++}
++
++struct Fit {
++    lag: usize,
++    rho: f32,
++    gain: f32,
++    x_mean: f32,
++    x_rms: f32,
++}
++
++fn mean_rms(x: &[f32]) -> (f32, f32) {
++    let n = x.len() as f32;
++    let (mut sum, mut ss) = (0.0, 0.0);
++    for &v in x {
++        sum += v;
++        ss += v * v;
++    }
++    let mean = sum / n;
++    (mean, (ss / n - mean * mean).max(0.0).sqrt())
++}
++
++// Centered one-tap least-squares projection. Reject estimates which would
++// amplify a weak reference or absorb an unrelated, dominant near-end source.
++fn fit(x: &[f32], y: &[f32], lag: usize, min_ref: f32) -> Option<Fit> {
++    let n = x.len() as f32;
++    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
++    for (&a, &b) in x.iter().zip(y) {
++        sx += a;
++        sy += b;
++        sxx += a * a;
++        syy += b * b;
++        sxy += a * b;
++    }
++    let vx = (sxx - sx * sx / n).max(0.0);
++    let vy = (syy - sy * sy / n).max(0.0);
++    let cov = sxy - sx * sy / n;
++    let xrms = (vx / n).sqrt();
++    if xrms < min_ref || vy < n * MIN_OMNI * MIN_OMNI {
++        return None;
++    }
++    let gain = cov / vx;
++    let rho = cov / (vx * vy).sqrt();
++    if !gain.is_finite() || !rho.is_finite() || gain.abs() > MAX_GAIN {
++        return None;
++    }
++    Some(Fit { lag, rho, gain, x_mean: sx / n, x_rms: xrms })
++}
++
++// Two half-blocks must agree with the full-block estimate. A short
++// accidental correlation peak or an unrelated speech burst is left alone.
++fn stable(x: &[f32], y: &[f32], full: &Fit, min_ref: f32) -> bool {
++    if full.rho.abs() < MIN_RHO {
++        return false;
++    }
++    let mid = x.len() / 2;
++    for (a, b) in [(&x[..mid], &y[..mid]), (&x[mid..], &y[mid..])] {
++        let Some(f) = fit(a, b, full.lag, min_ref * 0.5) else {
++            return false;
++        };
++        if f.rho.abs() < MIN_HALF_RHO || f.gain * full.gain <= 0.0 {
++            return false;
++        }
++        if (f.gain - full.gain).abs() > full.gain.abs() * 0.6 {
++            return false;
++        }
++    }
++    true
++}
++
++impl WakeClean {
++    pub(crate) fn from_env(model: &Model) -> Option<Self> {
++        if model.codename != "station-midi"
++            || std::env::var("PULSAR_WAKE_CLEAN").as_deref() != Ok("1")
++        {
++            return None;
++        }
++        log::info!("wake-clean: experimental causal residual cancellation enabled");
++        Some(Self::new())
++    }
++
++    fn new() -> Self {
++        Self {
++            mark: -1,
++            dropped: 0,
++            history: [0.0; LEN],
++            coarse_ref: [0.0; LEN / DS],
++            coarse_y: [0.0; N / DS],
++            cleaned: [0.0; N],
++            seen: 0,
++            peak_ref: 0.0,
++        }
++    }
++
++    pub(crate) fn reset(&mut self) {
++        self.mark = -1;
++        self.seen = 0;
++        self.peak_ref = 0.0;
++        self.history.fill(0.0);
++    }
++
++    pub(crate) fn process<'a>(
++        &'a mut self,
++        mark: i64,
++        now: i64,
++        dropped: u64,
++        refs: &[f32],
++        y: &'a [f32],
++    ) -> &'a [f32] {
++        if mark < 0 || !(0..WINDOW_MS).contains(&(now - mark))
++            || refs.len() != N * 6 || y.len() != N
++        {
++            if self.mark != -1 { self.reset(); }
++            return y;
++        }
++        if mark != self.mark {
++            self.reset();
++            self.mark = mark;
++            self.dropped = dropped;
++        } else if dropped != self.dropped {
++            // Discontinuous capture: never use a reference from before the gap.
++            self.reset();
++            self.mark = mark;
++            self.dropped = dropped;
++        }
++
++        // Stereo R8/R9 are practically identical in the measured wake cue.
++        // Average 3 stereo 48 kHz frames into one 16 kHz reference sample.
++        self.history.copy_within(N..LEN, 0);
++        for (r, v) in refs.chunks_exact(6).zip(&mut self.history[HISTORY..]) {
++            *v = r.iter().sum::<f32>() / 6.0;
++        }
++        self.seen = (self.seen + N).min(LEN);
++        self.peak_ref = self.peak_ref.max(mean_rms(&self.history[HISTORY..]).1);
++        let min_ref = MIN_REF.max(self.peak_ref * 0.22);
++        if self.peak_ref < MIN_REF || mean_rms(y).1 < MIN_OMNI {
++            return y;
++        }
++
++        // Coarse causal search at 4 kHz, then refine to a full-rate estimate.
++        // Maximum ~800 x 128 samples per active block; no extra audio buffering.
++        for (r, v) in self.history.chunks_exact(DS).zip(&mut self.coarse_ref) {
++            *v = r.iter().sum::<f32>() / DS as f32;
++        }
++        for (r, v) in y.chunks_exact(DS).zip(&mut self.coarse_y) {
++            *v = r.iter().sum::<f32>() / DS as f32;
++        }
++        let max_lag = self.seen.saturating_sub(N).min(HISTORY);
++        let mut best: Option<Fit> = None;
++        for lag in 0..=max_lag / DS {
++            let i = HISTORY / DS - lag;
++            let x = &self.coarse_ref[i..i + N / DS];
++            let Some(f) = fit(x, &self.coarse_y, lag * DS, min_ref) else { continue };
++            if best.as_ref().is_none_or(|b| f.rho.abs() > b.rho.abs())
++                && stable(x, &self.coarse_y, &f, min_ref)
++            {
++                best = Some(f);
++            }
++        }
++        let Some(coarse) = best else { return y };
++        let mut best: Option<Fit> = None;
++        for lag in coarse.lag.saturating_sub(2 * DS)..=(coarse.lag + 2 * DS).min(max_lag) {
++            let i = HISTORY - lag;
++            let x = &self.history[i..i + N];
++            let Some(f) = fit(x, y, lag, min_ref) else { continue };
++            if best.as_ref().is_none_or(|b| f.rho.abs() > b.rho.abs())
++                && stable(x, y, &f, min_ref)
++            {
++                best = Some(f);
++            }
++        }
++        let Some(f) = best else { return y };
++        let x = &self.history[HISTORY - f.lag..HISTORY - f.lag + N];
++        for (i, ((a, b), out)) in x.iter().zip(y).zip(&mut self.cleaned).enumerate() {
++            // Taper only the correction at frame edges. The original samples
++            // are always present; there is no gate, mute or gain reduction.
++            let edge = (i.min(N - 1 - i).min(EDGE) as f32) / EDGE as f32;
++            *out = b - edge * f.gain * (a - f.x_mean);
++        }
++        let before = mean_rms(y).1;
++        let after = mean_rms(&self.cleaned).1;
++        if !after.is_finite() || after >= before {
++            return y;
++        }
++        log::info!(
++            "wake-clean mark={mark} dt={}ms lag={:.2}ms rho={:+.3} gain={:+.4} ref_rms={:.1}dBFS before={:.1}dBFS after={:.1}dBFS",
++            now - mark, f.lag as f32 / 16.0, f.rho, f.gain,
++            20.0 * f.x_rms.max(1e-12).log10(),
++            20.0 * before.max(1e-12).log10(),
++            20.0 * after.max(1e-12).log10()
++        );
++        &self.cleaned
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn noise(n: usize, mut seed: u32) -> Vec<f32> {
++        (0..n).map(|_| {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            ((seed >> 16) as f32 / 32768.0 - 1.0) * 0.3
++        }).collect()
++    }
++
++    // Band-limit synthetic reference to approximate a cue rather than white
++    // noise; the test includes a delay not aligned to the 4 kHz coarse grid.
++    fn signal(n: usize) -> Vec<f32> {
++        let x = noise(n + 7, 19);
++        x.windows(8).map(|z| z.iter().sum::<f32>() / 8.0).collect()
++    }
++
++    fn refs(x: &[f32]) -> Vec<f32> {
++        x.iter().flat_map(|&v| [v; 6]).collect()
++    }
++
++    #[test]
++    fn causal_delayed_echo_reduced_without_dropping_samples() {
++        let sig = signal(10 * N);
++        let delay = 1911;
++        let mut c = WakeClean::new();
++        for k in 0..10 {
++            let i = k * N;
++            let r = refs(&sig[i..i + N]);
++            let y = (i..i + N).map(|j| if j >= delay { -0.25 * sig[j - delay] } else { 0.0 }).collect::<Vec<_>>();
++            let out = c.process(0, k as i64 * 32, 0, &r, &y);
++            assert_eq!(out.len(), N);
++            if k >= 5 { assert!(mean_rms(out).1 < mean_rms(&y).1 * 0.35); }
++        }
++    }
++
++    #[test]
++    fn quiet_independent_voice_with_echo() {
++        let sig = signal(10 * N);
++        let speech = noise(10 * N, 77);
++        let delay = 1911;
++        let mut c = WakeClean::new();
++        for k in 0..10 {
++            let i = k * N;
++            let r = refs(&sig[i..i + N]);
++            let echo = (i..i + N).map(|j| if j >= delay { -0.25 * sig[j - delay] } else { 0.0 }).collect::<Vec<_>>();
++            let near = speech[i..i + N].iter().map(|v| v * 0.04).collect::<Vec<_>>();
++            let y = echo.iter().zip(&near).map(|(a, b)| a + b).collect::<Vec<_>>();
++            let out = c.process(0, k as i64 * 32, 0, &r, &y);
++            if k >= 5 {
++                let error = out.iter().zip(&near).map(|(a, b)| a - b).collect::<Vec<_>>();
++                assert!(mean_rms(&error).1 < mean_rms(&echo).1 * 0.4);
++            }
++        }
++    }
++
++    #[test]
++    fn dominant_unrelated_near_end_unchanged() {
++        let sig = signal(8 * N);
++        let speech = noise(8 * N, 77);
++        let mut c = WakeClean::new();
++        for k in 0..8 {
++            let i = k * N;
++            let r = refs(&sig[i..i + N]);
++            let y = &speech[i..i + N];
++            assert_eq!(c.process(0, k as i64 * 32, 0, &r, y), y);
++        }
++    }
++
++    #[test]
++    fn no_cue_silent_reference_or_expired_window_unchanged() {
++        let mut c = WakeClean::new();
++        let y = noise(N, 41);
++        let r = refs(&y);
++        assert_eq!(c.process(-1, 0, 0, &r, &y), y.as_slice());
++        assert_eq!(c.process(0, WINDOW_MS, 0, &r, &y), y.as_slice());
++        assert_eq!(c.process(20, 20, 0, &vec![0.0; N * 6], &y), y.as_slice());
++        assert_eq!(c.process(20, 52, 1, &vec![0.0; N * 6], &y), y.as_slice());
++    }
++}
+diff --git a/satellite/crates/pulsar/src/controller/voice.rs b/satellite/crates/pulsar/src/controller/voice.rs
+index aeed44b..db4ef82 100644
+--- a/satellite/crates/pulsar/src/controller/voice.rs
++++ b/satellite/crates/pulsar/src/controller/voice.rs
+@@ -255,7 +255,9 @@ impl Controller {
+         // Продолжение разговора не воспроизводит звук новой активации.
+         let wake_sound = self.st.wake_sound;
+         self.mic.mark_wake_levels();
+-        match logic::wake_cue(explicit, wake_sound) {
++        let cue = logic::wake_cue(explicit, wake_sound);
++        self.mic.mark_wake_clean(matches!(cue, logic::WakeCue::Sound));
++        match cue {
+             logic::WakeCue::Keep => {}
+             logic::WakeCue::Sound => {
+                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
