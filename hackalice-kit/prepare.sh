@@ -8,10 +8,11 @@ FORK=https://github.com/Mostmac/pulsar.git
 LEGACY_BASE=1a45067e30f9f9081252a65f87242e2a5659d25a
 LEGACY=6385a0b1b0f5c61277cd181c14f06d803155cc33
 LAB_BASE=37e2fe1c7e3438f05ebc7f8f1fc53030feb675e3
+WAKE_BASE=df2cc5a960b2fdaba81e3e426b1ecd8a074e5e19
 
 usage() {
     echo "Usage: sh prepare.sh legacy|wake-corr-lab|wake-clean NEW_DIRECTORY [upstream-ref]" >&2
-    echo "An optional upstream-ref is supported by legacy and wake-clean, for a new, untested port." >&2
+    echo "wake-clean defaults to Pulsar v0.7.0. An upstream-ref may be specified for legacy or wake-clean." >&2
     exit 2
 }
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -28,7 +29,7 @@ case "$ref" in -*) usage ;; esac
 [ -n "$dest" ] || usage
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "Destination already exists; choose a new directory."
 command -v git >/dev/null || fail "git is required."
-# Check diagnostic files before creating the destination.
+# Check the archived patches before creating the destination.
 check_hash() {
     expected=$1
     file=$2
@@ -53,6 +54,7 @@ mkdir -- "$dest"
 dest=$(CDPATH= cd -- "$dest" && pwd -P)
 tmp=$(mktemp -d)
 ready=0
+wake_controls=off
 cleanup() {
     rc=$?
     trap - EXIT
@@ -99,9 +101,8 @@ case "$profile" in
         ;;
     wake-corr-lab|wake-clean)
         if [ -z "$ref" ]; then
-            fetch_exact upstream "$LAB_BASE"
-            base=$LAB_BASE
-            status=known-source
+            if [ "$profile" = wake-clean ]; then base=$WAKE_BASE; else base=$LAB_BASE; fi
+            fetch_exact upstream "$base"
         else
             # Fetch a selected upstream revision and tags for a traceable version.
             # Applying cleanly is NOT a compatibility or hardware test.
@@ -109,11 +110,22 @@ case "$profile" in
             base=$(g rev-parse 'FETCH_HEAD^{commit}')
             status=untested-port
         fi
+        if [ "$base" = "$LAB_BASE" ]; then status=known-source; fi
+        if [ "$base" = "$WAKE_BASE" ]; then status=release-source; fi
+        if [ "$profile" = wake-clean ] && [ "$base" != "$LAB_BASE" ]; then
+            check_hash 16070753c31718c83390fadeadf22b28d1df1edf5d9b12c930b5c45dc18e82ad "$KIT/patches/wake-end-volume-df2cc5a.patch"
+            check_hash cf9100668004c4c85ae960ca850b9bbad6c2a08194b871fdf30aadd2f6364c2b "$KIT/patches/wake-diagnostics-df2cc5a.patch"
+        fi
         g checkout -q --detach "$base"
         apply_checked "$KIT/patches/wake-levels-37e2fe1.patch"
         apply_checked "$KIT/patches/wake-corr-37e2fe1.patch"
         if [ "$profile" = wake-clean ]; then
             apply_checked "$KIT/patches/wake-clean-37e2fe1.patch"
+            if [ "$base" != "$LAB_BASE" ]; then
+                apply_checked "$KIT/patches/wake-end-volume-df2cc5a.patch"
+                apply_checked "$KIT/patches/wake-diagnostics-df2cc5a.patch"
+                wake_controls=on
+            fi
         else
             status=diagnostic-only
         fi
@@ -122,8 +134,8 @@ esac
 g diff --cached --check
 g diff --check
 # Mark only a fully prepared checkout. Store metadata inside .git, not source.
-printf 'profile=%s\nbase=%s\nstatus=%s\nlegacy_commit=%s\n' \
-    "$profile" "$base" "$status" "$LEGACY" > "$dest/.git/hackalice-kit-ready"
+printf 'profile=%s\nbase=%s\nstatus=%s\nlegacy_commit=%s\nwake_controls=%s\n' \
+    "$profile" "$base" "$status" "$LEGACY" "$wake_controls" > "$dest/.git/hackalice-kit-ready"
 ready=1
 printf 'PREPARED: %s\nprofile=%s\nbase=%s\nstatus=%s\n' "$dest" "$profile" "$base" "$status"
 printf '%s\n' "No station or HA was modified. Review and test before installation."

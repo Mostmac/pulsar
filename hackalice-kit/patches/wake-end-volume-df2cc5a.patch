@@ -1,0 +1,691 @@
+diff --git a/satellite/crates/pulsar-esphome/src/server/commands.rs b/satellite/crates/pulsar-esphome/src/server/commands.rs
+index 5433b2e..5582dcd 100644
+--- a/satellite/crates/pulsar-esphome/src/server/commands.rs
++++ b/satellite/crates/pulsar-esphome/src/server/commands.rs
+@@ -292,6 +292,12 @@ impl Server {
+                 };
+                 (NumberId::MicGain, db as f32)
+             }
++            key::NUMBER_WAKE_END_VOLUME => {
++                let Some(db) = crate::wake_end_volume_db(v) else {
++                    return;
++                };
++                (NumberId::WakeEndVolume, db as f32)
++            }
+             _ => return,
+         };
+         self.emit(ApiEvent::Number(id, v));
+diff --git a/satellite/crates/pulsar-esphome/src/server/entities.rs b/satellite/crates/pulsar-esphome/src/server/entities.rs
+index f5294c8..3b88d0c 100644
+--- a/satellite/crates/pulsar-esphome/src/server/entities.rs
++++ b/satellite/crates/pulsar-esphome/src/server/entities.rs
+@@ -59,6 +59,7 @@ pub(super) mod key {
+     pub const SW_BLUETOOTH: u32 = 41;
+     pub const TEXT_BLUETOOTH: u32 = 42;
+     pub const ACTION_BT: u32 = 43;
++    pub const NUMBER_WAKE_END_VOLUME: u32 = 44;
+ }
+ 
+ /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
+@@ -149,6 +150,7 @@ pub(super) struct Cache {
+     followup_duration: FloatState,
+     command_offset: FloatState,
+     mic_gain: FloatState,
++    wake_end_volume: FloatState,
+     clock_text: StrState,
+     clock_face: StrState,
+     zigbee_mode: StrState,
+@@ -190,6 +192,7 @@ impl Cache {
+             followup_duration: FloatState::default(),
+             command_offset: FloatState::default(),
+             mic_gain: FloatState::default(),
++            wake_end_volume: FloatState::default(),
+             clock_text: StrState::default(),
+             clock_face: StrState::default(),
+             zigbee_mode: StrState::default(),
+@@ -449,6 +452,14 @@ impl Server {
+             (0.0, crate::MIC_GAIN_MAX_DB as f32, 1.0),
+             "dB",
+         ));
++        out.push(number(
++            "wake_end_sound_volume",
++            key::NUMBER_WAKE_END_VOLUME,
++            "Wake/End Sound Volume",
++            "mdi:volume-medium",
++            (crate::WAKE_END_VOLUME_MIN_DB as f32, 0.0, 1.0),
++            "dB",
++        ));
+         let select = |oid, key, name, icon, options: &[String], category: Option<u32>| {
+             let mut w = Writer::new();
+             entity_head(&mut w, oid, key, name);
+@@ -924,6 +935,12 @@ impl Server {
+             self.cache.mic_gain,
+             to,
+         );
++        self.send_float(
++            msg::NUMBER_STATE,
++            key::NUMBER_WAKE_END_VOLUME,
++            self.cache.wake_end_volume,
++            to,
++        );
+         self.send_cached_str(
+             msg::SELECT_STATE,
+             key::SELECT_MUSIC_VIZ,
+@@ -1095,6 +1112,9 @@ impl Server {
+                     }
+                     NumberId::CommandOffset => (&mut c.command_offset, key::NUMBER_COMMAND_OFFSET),
+                     NumberId::MicGain => (&mut c.mic_gain, key::NUMBER_MIC_GAIN),
++                    NumberId::WakeEndVolume => {
++                        (&mut c.wake_end_volume, key::NUMBER_WAKE_END_VOLUME)
++                    }
+                 };
+                 *s = FloatState { has: true, v };
+                 let s = *s;
+@@ -1106,6 +1126,7 @@ impl Server {
+                                 | NumberId::FollowupDuration
+                                 | NumberId::CommandOffset
+                                 | NumberId::MicGain
++                                | NumberId::WakeEndVolume
+                         ))
+                 {
+                     self.send_float(msg::NUMBER_STATE, key, s, None);
+diff --git a/satellite/crates/pulsar-esphome/src/server/tests/entities.rs b/satellite/crates/pulsar-esphome/src/server/tests/entities.rs
+index 3ac3338..a05cba7 100644
+--- a/satellite/crates/pulsar-esphome/src/server/tests/entities.rs
++++ b/satellite/crates/pulsar-esphome/src/server/tests/entities.rs
+@@ -1127,9 +1127,9 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
+                 }
+                 keys.push(field(&m, 2).unwrap().u32());
+             }
+-            // 18 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
++            // 19 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+             // Button.
+-            assert_eq!(keys.len(), 19, "keys: {keys:?}");
++            assert_eq!(keys.len(), 20, "keys: {keys:?}");
+             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
+             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
+             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
+@@ -1615,6 +1615,67 @@ async fn command_offset_is_universal_config_clamped_and_replayed() {
+     }
+ }
+ 
++#[tokio::test]
++async fn wake_end_volume_is_listed_validated_and_replayed_without_a_clock() {
++    local()
++        .run_until(async {
++            let (id, mut cfg) = selftest("now");
++            cfg.has_clock = false;
++            let (h, mut rx, port) = start_with(id, cfg);
++            let mut p = Peer::connect(port).await;
++            p.hello("HA").await;
++            event(&mut rx).await;
++            let k = key::NUMBER_WAKE_END_VOLUME;
++            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
++            let listed = p.sync().await;
++            let entry = listed
++                .iter()
++                .filter(|(ty, m)| {
++                    *ty == msg::LIST_NUMBER && field(m, 2).is_some_and(|f| f.u32() == k)
++                })
++                .map(|(_, m)| m)
++                .collect::<Vec<_>>();
++            let [m] = entry.as_slice() else {
++                panic!("expected exactly one Wake/End number")
++            };
++            assert_eq!(field(m, 3).unwrap().data, b"Wake/End Sound Volume");
++            assert_eq!(field(m, 6).unwrap().flt(), -30.0);
++            assert_eq!(field(m, 7).map_or(0.0, |f| f.flt()), 0.0);
++            assert_eq!(field(m, 8).unwrap().flt(), 1.0);
++            assert_eq!(field(m, 11).unwrap().data, b"dB");
++            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
++            p.sync().await;
++            for (input, expected) in [
++                (-99.0, Some(-30.0)),
++                (-17.6, Some(-18.0)),
++                (5.0, Some(0.0)),
++                (f32::NAN, None),
++                (f32::INFINITY, None),
++            ] {
++                p.send(msg::NUMBER_CMD, &kv(k, |w| w.flt(2, input, true)))
++                    .await;
++                assert_eq!(
++                    drain(&mut p, &mut rx).await,
++                    expected
++                        .map(|v| ApiEvent::Number(NumberId::WakeEndVolume, v))
++                        .into_iter()
++                        .collect::<Vec<_>>()
++                );
++            }
++            h.publish_number(NumberId::WakeEndVolume, -18.0);
++            let pushed = p.sync().await;
++            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
++            for states in [pushed, p.sync().await] {
++                let (_, m) = states
++                    .iter()
++                    .find(|(_, m)| state_key(m) == Some(k))
++                    .unwrap();
++                assert_eq!(field(m, 2).unwrap().flt(), -18.0);
++            }
++        })
++        .await;
++}
++
+ #[tokio::test]
+ async fn mic_gain_is_universal_config_clamped_and_replayed() {
+     for has_clock in [true, false] {
+diff --git a/satellite/crates/pulsar-esphome/src/types.rs b/satellite/crates/pulsar-esphome/src/types.rs
+index 04da6f4..36a6481 100644
+--- a/satellite/crates/pulsar-esphome/src/types.rs
++++ b/satellite/crates/pulsar-esphome/src/types.rs
+@@ -330,8 +330,17 @@ pub fn mic_gain_db(v: f32) -> Option<u32> {
+         .then(|| v.round().clamp(0.0, MIC_GAIN_MAX_DB as f32) as u32)
+ }
+ 
++pub const WAKE_END_VOLUME_MIN_DB: i32 = -30;
++pub const WAKE_END_VOLUME_DEFAULT_DB: i32 = -13;
++
++/// Громкость сигнала из команды HA или `state.conf`: целые дБ от −30 до 0.
++pub fn wake_end_volume_db(v: f32) -> Option<i32> {
++    v.is_finite()
++        .then(|| v.round().clamp(WAKE_END_VOLUME_MIN_DB as f32, 0.0) as i32)
++}
++
+ /// Яркость часов 0..100 %, прокрутка часов 100..2000 мс, скорость LED 0.25..4 ×, follow-up 0..10 с,
+-/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ.
++/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ, громкость Wake/End −30..0 дБ.
+ #[repr(u32)]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum NumberId {
+@@ -341,6 +350,7 @@ pub enum NumberId {
+     FollowupDuration = 4,
+     CommandOffset = 5,
+     MicGain = 6,
++    WakeEndVolume = 7,
+ }
+ 
+ #[repr(u32)]
+diff --git a/satellite/crates/pulsar-esphome/tests/golden/selftest_raw.txt b/satellite/crates/pulsar-esphome/tests/golden/selftest_raw.txt
+index 4b8d6b0..18f7c3d 100644
+--- a/satellite/crates/pulsar-esphome/tests/golden/selftest_raw.txt
++++ b/satellite/crates/pulsar-esphome/tests/golden/selftest_raw.txt
+@@ -20,6 +20,7 @@
+ # Number key 38 "Microphone gain" (config, mdi:microphone-plus, 0..40 dB, step 1) after "Command start offset" on every model; not published by the selftest, so its state is missing.
+ # Switch key 39 "Wake sound" (config, mdi:volume-high) after "Voice indication" on every model; not published by the selftest, so its state is missing.
+ # Switch key 40 "Clock colon blink" (config, mdi:dots-vertical) after "Clock display" when the clock is there; not published by the selftest, so its state is missing.
++# Number key 44 "Wake/End Sound Volume" (config, -30..0 dB, step 1) after "Microphone gain".
+ 2 0801100f1a0c70756c73617220302e312e30220f70756c7361722d73656c6674657374
+ 36 -
+ 10 120f70756c7361722d73656c66746573741a1130323a30303a30303a43303a46463a45452208323032362e392e302a154f637420323420323032362c2031393a33363a3536321359616e6465782053746174696f6e204d696469421070756c7361722e736174656c6c6974654a05302e312e30620659616e6465786a2fd0afd0bdd0b4d0b5d0bad18120d0a1d182d0b0d0bdd186d0b8d18f20d09cd0b8d0b4d0b8202873656c66746573742988013d
+@@ -39,6 +40,7 @@
+ 49 0a11666f6c6c6f7775705f6475726174696f6e15220000001a12466f6c6c6f772d7570206475726174696f6e2a166d64693a6d6963726f70686f6e652d6d6573736167653d00002041450000803f50015a01736002
+ 49 0a14636f6d6d616e645f73746172745f6f666673657415240000001a14436f6d6d616e64207374617274206f66667365742a1b6d64693a6172726f772d657870616e642d686f72697a6f6e74616c350000c8c23d00004843450000204150015a026d736002
+ 49 0a0f6d6963726f70686f6e655f6761696e15260000001a0f4d6963726f70686f6e65206761696e2a136d64693a6d6963726f70686f6e652d706c75733d00002042450000803f50015a0264426002
++49 0a1577616b655f656e645f736f756e645f766f6c756d65152c0000001a1557616b652f456e6420536f756e6420566f6c756d652a116d64693a766f6c756d652d6d656469756d350000f0c1450000803f50015a0264426002
+ 52 0a136d757369635f76697375616c697a6174696f6e151a0000001a134d757369632076697375616c697a6174696f6e2a0d6d64693a657175616c697a657232034f6666320a416c6c207374796c65733208537065637472756d4001
+ 52 0a0a636173655f636f6c6f72151d0000001a0a4361736520636f6c6f722a0b6d64693a70616c6574746532044e6f6e653204626c75654001
+ 52 0a0b636c6f636b5f6d75736963151f0000001a0b436c6f636b206d757369632a156d64693a657175616c697a65722d6f75746c696e6532034f666632064c6576656c734001
+@@ -91,6 +93,7 @@
+ 50 0d220000001801
+ 50 0d240000001801
+ 50 0d260000001801
++50 0d2c0000001801
+ 53 0d1a000000120a416c6c207374796c6573
+ 53 0d1d00000012044e6f6e65
+ 53 0d1f00000012034f6666
+diff --git a/satellite/crates/pulsar-media/src/pcm_out.rs b/satellite/crates/pulsar-media/src/pcm_out.rs
+index c778817..7a43a90 100644
+--- a/satellite/crates/pulsar-media/src/pcm_out.rs
++++ b/satellite/crates/pulsar-media/src/pcm_out.rs
+@@ -74,8 +74,8 @@ struct FeedState {
+ }
+ 
+ /// PCM of one item between its reader and the writer.
+-#[derive(Default)]
+ struct Feed {
++    gain: f32,
+     state: Mutex<FeedState>,
+     space: Condvar,
+ }
+@@ -155,7 +155,7 @@ impl Output {
+     }
+ 
+     /// Item `item` starts (any previous one is dropped); returns the fd for the fdsink.
+-    pub(crate) fn begin(&mut self, item: u64) -> Option<RawFd> {
++    pub(crate) fn begin(&mut self, item: u64, item_gain: f32) -> Option<RawFd> {
+         self.flush();
+         let (src, sink_end) = UnixStream::pair()
+             .inspect_err(|e| error!("player: announce socketpair: {e}"))
+@@ -166,7 +166,11 @@ impl Output {
+             .set_nonblocking(true)
+             .inspect_err(|e| error!("player: announce socket: {e}"))
+             .ok()?;
+-        let feed = Arc::new(Feed::default());
++        let feed = Arc::new(Feed {
++            gain: item_gain,
++            state: Mutex::default(),
++            space: Condvar::new(),
++        });
+         let reader_feed = Arc::clone(&feed);
+         std::thread::Builder::new()
+             .name("announce-rd".into())
+@@ -377,7 +381,7 @@ impl Writer {
+             }
+         }
+         if self.phase == Phase::Playing {
+-            let wrote = match self.write(&mut st) {
++            let wrote = match self.write(&mut st, feed.gain) {
+                 Ok(w) => w,
+                 Err(()) => {
+                     drop(st);
+@@ -434,7 +438,7 @@ impl Writer {
+     }
+ 
+     /// Writes what the device takes. Err when the PCM failed for good.
+-    fn write(&mut self, st: &mut FeedState) -> Result<bool, ()> {
++    fn write(&mut self, st: &mut FeedState, item_gain: f32) -> Result<bool, ()> {
+         let mut wrote = false;
+         loop {
+             let frames = st.data.len() / FRAME_BYTES;
+@@ -455,7 +459,7 @@ impl Writer {
+                 return Ok(wrote);
+             }
+             let n = frames.min(avail);
+-            let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
++            let gain = f32::from_bits(self.gain.load(Ordering::Relaxed)) * item_gain;
+             let (head, tail) = st.data.as_slices();
+             let head_frames = head.len() / FRAME_BYTES;
+             let res = if gain == 1.0 && head_frames > 0 {
+diff --git a/satellite/crates/pulsar-media/src/player.rs b/satellite/crates/pulsar-media/src/player.rs
+index 1bd4d7a..67f2f93 100644
+--- a/satellite/crates/pulsar-media/src/player.rs
++++ b/satellite/crates/pulsar-media/src/player.rs
+@@ -276,7 +276,7 @@ pub(crate) trait Backend: Send {
+     fn element(&self, ch: Channel) -> *const c_void;
+     /// ANNOUNCE: item `item` of the PCM output starts (the pipeline is in NULL); false when its
+     /// output could not be set up.
+-    fn out_begin(&mut self, item: u64) -> bool;
++    fn out_begin(&mut self, item: u64, item_gain: f32) -> bool;
+     /// ANNOUNCE reached EOS and its pipeline is in NULL: the output plays the rest, then reports
+     /// PlayedOut.
+     fn out_end(&mut self);
+@@ -392,6 +392,7 @@ struct Chan {
+     music_start_reported: bool,
+     /// ANNOUNCE: the output item of the current url (0 = none).
+     out_gen: u64,
++    item_gain: f32,
+     all_ok: bool,
+     /// Network retries of the current url.
+     retries: u32,
+@@ -418,6 +419,7 @@ impl Chan {
+             reached_playing: false,
+             music_start_reported: false,
+             out_gen: 0,
++            item_gain: 1.0,
+             all_ok: true,
+             retries: 0,
+             started_ms: 0,
+@@ -525,7 +527,10 @@ impl Machine {
+             self.out_gen += 1;
+             let item = self.out_gen;
+             self.chans[ch.index()].out_gen = item;
+-            if !self.backend.out_begin(item) {
++            if !self
++                .backend
++                .out_begin(item, self.chans[ch.index()].item_gain)
++            {
+                 error!("player: ch{} no output for {uri}", ch.index());
+                 self.advance(ch, false);
+                 return;
+@@ -762,7 +767,7 @@ impl Machine {
+         }
+     }
+ 
+-    fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>) {
++    fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>, item_gain: f32) {
+         if urls.is_empty() {
+             self.halt(ch, true);
+             self.shared.complete(ch, id, false);
+@@ -771,6 +776,7 @@ impl Machine {
+         self.cancel_retry(ch);
+         let c = &mut self.chans[ch.index()];
+         c.urls = urls;
++        c.item_gain = item_gain;
+         c.index = 0;
+         c.item = id;
+         c.active = true;
+@@ -949,8 +955,8 @@ impl Backend for GstBackend {
+         self.pipes[ch.index()].addr()
+     }
+ 
+-    fn out_begin(&mut self, item: u64) -> bool {
+-        let Some(fd) = self.out.begin(item) else {
++    fn out_begin(&mut self, item: u64, item_gain: f32) -> bool {
++        let Some(fd) = self.out.begin(item, item_gain) else {
+             return false;
+         };
+         self.pipes[Channel::Announce.index()].set_out_fd(fd);
+@@ -1125,13 +1131,22 @@ impl PlayerHandle {
+     /// (3 times, 1/2/4 s apart, resuming at the position reached) before moving on; local files
+     /// and ANNOUNCE fail at once.
+     pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
++        self.play_with_gain(ch, urls, 1.0)
++    }
++
++    /// Ослабление отдельного объявления 0..=1 применяется к его PCM вместе с громкостью канала.
++    pub fn play_announce_with_gain(&self, urls: Vec<String>, item_gain: f32) -> PlayId {
++        self.play_with_gain(Channel::Announce, urls, item_gain.clamp(0.0, 1.0))
++    }
++
++    fn play_with_gain(&self, ch: Channel, urls: Vec<String>, item_gain: f32) -> PlayId {
+         let id = PlayId(self.inner.next_id.get());
+         self.inner.next_id.set(id.0 + 1);
+         self.inner.shared.supersede(ch, Some(id));
+         if self.inner.exec.is_none() {
+             self.inner.shared.complete(ch, id, false);
+         }
+-        self.invoke(move |m| m.play(ch, id, urls));
++        self.invoke(move |m| m.play(ch, id, urls, item_gain));
+         id
+     }
+ 
+@@ -1331,6 +1346,7 @@ mod tests {
+         fail_next_start: bool,
+         position: Option<i64>,
+         seek_ok: bool,
++        out_item_gains: Vec<f32>,
+     }
+ 
+     struct FakeBackend(Arc<Mutex<Fake>>);
+@@ -1387,7 +1403,8 @@ mod tests {
+         fn element(&self, _: Channel) -> *const c_void {
+             std::ptr::null()
+         }
+-        fn out_begin(&mut self, item: u64) -> bool {
++        fn out_begin(&mut self, item: u64, item_gain: f32) -> bool {
++            self.0.lock().unwrap().out_item_gains.push(item_gain);
+             self.log(format!("out begin {item}"));
+             true
+         }
+@@ -1676,6 +1693,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn wake_end_item_gain_is_reset_for_regular_announcements() {
++        let r = Rig::new();
++        r.h.play_announce_with_gain(vec!["/cue".into()], 0.25);
++        r.h.play(Announce, vec!["/tts".into()]);
++        r.pump();
++        assert_eq!(r.fake.lock().unwrap().out_item_gains, [0.25, 1.0]);
++    }
++
++    #[test]
++    fn wake_end_item_gain_is_bounded_to_unit_interval() {
++        let r = Rig::new();
++        r.h.play_announce_with_gain(vec!["/cue".into()], 1.5);
++        r.h.play_announce_with_gain(vec!["/cue".into()], -0.5);
++        r.pump();
++        assert_eq!(r.fake.lock().unwrap().out_item_gains, [1.0, 0.0]);
++    }
++
+     #[test]
+     fn announce_ignores_buffering_and_output_events_of_replaced_items() {
+         let mut r = Rig::new();
+diff --git a/satellite/crates/pulsar/src/controller/entities.rs b/satellite/crates/pulsar/src/controller/entities.rs
+index a076730..c42a85f 100644
+--- a/satellite/crates/pulsar/src/controller/entities.rs
++++ b/satellite/crates/pulsar/src/controller/entities.rs
+@@ -94,6 +94,7 @@ impl Controller {
+             self.st.command_start_offset_ms as f32,
+         );
+         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
++        api.publish_number(NumberId::WakeEndVolume, self.st.wake_end_volume_db as f32);
+         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
+         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
+         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
+@@ -267,6 +268,13 @@ impl Controller {
+                 self.mic.set_mic_gain(db);
+                 self.api.publish_number(id, db as f32);
+             }
++            NumberId::WakeEndVolume => {
++                let Some(db) = pulsar_esphome::wake_end_volume_db(value) else {
++                    return;
++                };
++                self.st.wake_end_volume_db = db;
++                self.api.publish_number(id, db as f32);
++            }
+         }
+         self.persist();
+     }
+diff --git a/satellite/crates/pulsar/src/controller/voice.rs b/satellite/crates/pulsar/src/controller/voice.rs
+index 9b1bd5b..32c2585 100644
+--- a/satellite/crates/pulsar/src/controller/voice.rs
++++ b/satellite/crates/pulsar/src/controller/voice.rs
+@@ -24,6 +24,24 @@ enum PipelineStart {
+     Arbitrated(String),
+ }
+ 
++fn wake_end_gain(db: i32) -> f32 {
++    // Сигналы берутся из оригинальных файлов прошивки своей модели.
++    10.0f32.powf(db as f32 / 20.0)
++}
++
++#[cfg(test)]
++#[test]
++fn wake_end_gain_uses_original_cue_levels() {
++    for (db, expected) in [
++        (-30, 0.031_622_78),
++        (pulsar_esphome::WAKE_END_VOLUME_DEFAULT_DB, 0.223_872_11),
++    ] {
++        let gain = wake_end_gain(db);
++        assert!((gain - expected).abs() < 0.000_001, "{db} dB: {gain}");
++    }
++    assert_eq!(wake_end_gain(0), 1.0);
++}
++
+ impl Controller {
+     fn arbitration_on(&self) -> bool {
+         self.st.nearest_answers && self.arbiter.ok()
+@@ -293,7 +311,10 @@ impl Controller {
+             logic::WakeCue::Keep => {}
+             logic::WakeCue::Sound => {
+                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
+-                self.player.play(Channel::Announce, vec![sound]);
++                self.player.play_announce_with_gain(
++                    vec![sound],
++                    wake_end_gain(self.st.wake_end_volume_db),
++                );
+             }
+             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
+         }
+@@ -424,7 +445,7 @@ impl Controller {
+                     self.show_ui(UiState::Error);
+                     if !self.followup.ended_without_text() {
+                         let sound = format!("{SOUNDS}{}", self.model.error_sound);
+-                        self.play_closing_earcon(sound);
++                        self.play_closing_earcon(sound, 1.0);
+                     }
+                 }
+             }
+@@ -616,11 +637,23 @@ impl Controller {
+     }
+ 
+     /// Error and cancel sounds outlive the dialog they close; music stays ducked until they end.
+-    pub(super) fn play_closing_earcon(&mut self, path: String) {
++    fn play_closing_earcon(&mut self, path: String, gain: f32) {
+         self.closing_earcon = true;
+         self.earcon_seq += 1;
+-        let seq = self.earcon_seq;
+-        self.play_announce(vec![path], Pending::Earcon { seq });
++        let id = self.player.play_announce_with_gain(vec![path], gain);
++        self.pending.insert(
++            id,
++            Pending::Earcon {
++                seq: self.earcon_seq,
++            },
++        );
++    }
++
++    fn play_cancel_cue(&mut self) {
++        self.play_closing_earcon(
++            format!("{SOUNDS}{}", self.model.cancel_sound),
++            wake_end_gain(self.st.wake_end_volume_db),
++        );
+     }
+ 
+     pub(super) fn play_no_reply_cue(&mut self) {
+@@ -631,7 +664,7 @@ impl Controller {
+             self.timer_ringing,
+             self.closing_earcon,
+         ) {
+-            self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
++            self.play_cancel_cue();
+         }
+     }
+ 
+@@ -640,7 +673,7 @@ impl Controller {
+     /// обрывается вместе с ним.
+     fn cancel_dialog(&mut self) {
+         self.interrupt_speech();
+-        self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
++        self.play_cancel_cue();
+         self.finish_interaction();
+     }
+ 
+diff --git a/satellite/crates/pulsar/src/settings.rs b/satellite/crates/pulsar/src/settings.rs
+index 4d14676..2d7e308 100644
+--- a/satellite/crates/pulsar/src/settings.rs
++++ b/satellite/crates/pulsar/src/settings.rs
+@@ -74,6 +74,7 @@ pub struct Settings {
+     pub voice_indication: bool,
+     /// Звук начала прослушивания: после wake word и по кнопке действия.
+     pub wake_sound: bool,
++    pub wake_end_volume_db: i32,
+     /// Сколько ждать начала речи в follow-up-реплике, с; 0 — не продолжать разговор.
+     pub followup_duration_s: u32,
+     /// Сдвиг начала звука запроса от точки хита спотера wake word, мс («Command start offset»).
+@@ -120,6 +121,7 @@ impl Default for Settings {
+             led_speed: 1.0,
+             voice_indication: true,
+             wake_sound: true,
++            wake_end_volume_db: pulsar_esphome::WAKE_END_VOLUME_DEFAULT_DB,
+             followup_duration_s: 10,
+             // Подбор 2026-11-04 (Миди, 35 фраз «Алиса»/«Яндекс», STT faster-whisper): хвост
+             // «Алисы» («Так,» перед командой) — до +20 мс, с +30 мс отрезается начало команды
+@@ -218,6 +220,16 @@ impl Settings {
+                 }
+                 b"voice_indication" => self.voice_indication = on,
+                 b"wake_sound" => self.wake_sound = on,
++                b"wake_end_volume_db" => {
++                    if let Some(db) = v
++                        .trim()
++                        .parse()
++                        .ok()
++                        .and_then(pulsar_esphome::wake_end_volume_db)
++                    {
++                        self.wake_end_volume_db = db;
++                    }
++                }
+                 b"followup_duration_s" => {
+                     if let Some(s) = pulsar_esphome::followup_duration_s(fv) {
+                         self.followup_duration_s = s;
+@@ -267,7 +279,7 @@ impl Settings {
+              led_speed={}\nvoice_indication={}\nled_case_color={}\nclock_music={}\n\
+              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
+              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
+-             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\n",
++             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nwake_end_volume_db={}\n",
+             f(self.volume),
+             f(self.volume_legacy),
+             b(self.muted),
+@@ -301,6 +313,7 @@ impl Settings {
+             b(self.wake_sound),
+             b(self.clock_colon_blink),
+             b(self.bluetooth_enabled),
++            self.wake_end_volume_db,
+         )
+     }
+ 
+diff --git a/satellite/crates/pulsar/src/settings/tests.rs b/satellite/crates/pulsar/src/settings/tests.rs
+index 5adba54..834c576 100644
+--- a/satellite/crates/pulsar/src/settings/tests.rs
++++ b/satellite/crates/pulsar/src/settings/tests.rs
+@@ -4,7 +4,8 @@
+ // затем `save`. С тех пор правились руками: `clock_auto_brightness` (после `clock_music`);
+ // `followup_duration_s` (10); `clock_format` (12h в load_odd.in, bogus → 24h в load_edge.in);
+ // `command_start_offset_ms` (0); `clock_spoken_numbers` (0); `mic_gain_db` (0);
+-// `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0). `wake_preroll` (бывший
++// `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0); `wake_end_volume_db` (−13).
++// `wake_preroll` (бывший
+ // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
+ // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.
+ 
+@@ -16,6 +17,23 @@ fn golden(name: &str) -> Vec<u8> {
+     std::fs::read(format!("{DIR}{name}")).unwrap()
+ }
+ 
++#[test]
++fn wake_end_volume_defaults_for_old_files_and_survives_reload() {
++    let dir = TmpDir::new();
++    let path = dir.0.join("state.conf");
++    std::fs::write(&path, b"wake_sound=1\n").unwrap();
++    let mut settings = Settings::default();
++    assert!(settings.load(&path));
++    assert_eq!(settings.wake_end_volume_db, -13);
++    settings.parse(b"wake_end_volume_db=-24.6\n");
++    assert!(settings.save(&path));
++    let mut restored = Settings::default();
++    assert!(restored.load(&path));
++    assert_eq!(restored.wake_end_volume_db, -25);
++    restored.parse(b"wake_end_volume_db=invalid\nwake_end_volume_db=NaN\n");
++    assert_eq!(restored.wake_end_volume_db, -25);
++}
++
+ #[test]
+ fn bluetooth_persists_permission_and_rejects_invalid_values() {
+     let mut settings = Settings::default();
+diff --git a/satellite/crates/pulsar/tests/golden/settings/load_edge.out b/satellite/crates/pulsar/tests/golden/settings/load_edge.out
+index 171b25b..364b982 100644
+--- a/satellite/crates/pulsar/tests/golden/settings/load_edge.out
++++ b/satellite/crates/pulsar/tests/golden/settings/load_edge.out
+@@ -31,3 +31,4 @@ mic_gain_db=0
+ wake_sound=1
+ clock_colon_blink=1
+ bluetooth_enabled=0
++wake_end_volume_db=-13
+diff --git a/satellite/crates/pulsar/tests/golden/settings/load_odd.out b/satellite/crates/pulsar/tests/golden/settings/load_odd.out
+index 3d49809..bd8607b 100644
+--- a/satellite/crates/pulsar/tests/golden/settings/load_odd.out
++++ b/satellite/crates/pulsar/tests/golden/settings/load_odd.out
+@@ -32,3 +32,4 @@ mic_gain_db=0
+ wake_sound=1
+ clock_colon_blink=1
+ bluetooth_enabled=0
++wake_end_volume_db=-13
+diff --git a/satellite/crates/pulsar/tests/golden/settings/save_default.conf b/satellite/crates/pulsar/tests/golden/settings/save_default.conf
+index 6a7b80c..32bd1e2 100644
+--- a/satellite/crates/pulsar/tests/golden/settings/save_default.conf
++++ b/satellite/crates/pulsar/tests/golden/settings/save_default.conf
+@@ -32,3 +32,4 @@ mic_gain_db=0
+ wake_sound=1
+ clock_colon_blink=1
+ bluetooth_enabled=0
++wake_end_volume_db=-13
+diff --git a/satellite/crates/pulsar/tests/golden/settings/save_extremes.conf b/satellite/crates/pulsar/tests/golden/settings/save_extremes.conf
+index 9f0936d..274c67b 100644
+--- a/satellite/crates/pulsar/tests/golden/settings/save_extremes.conf
++++ b/satellite/crates/pulsar/tests/golden/settings/save_extremes.conf
+@@ -32,3 +32,4 @@ mic_gain_db=0
+ wake_sound=1
+ clock_colon_blink=1
+ bluetooth_enabled=0
++wake_end_volume_db=-13
+diff --git a/satellite/crates/pulsar/tests/golden/settings/save_values.conf b/satellite/crates/pulsar/tests/golden/settings/save_values.conf
+index e562c40..ae842c6 100644
+--- a/satellite/crates/pulsar/tests/golden/settings/save_values.conf
++++ b/satellite/crates/pulsar/tests/golden/settings/save_values.conf
+@@ -32,3 +32,4 @@ mic_gain_db=0
+ wake_sound=1
+ clock_colon_blink=1
+ bluetooth_enabled=0
++wake_end_volume_db=-13

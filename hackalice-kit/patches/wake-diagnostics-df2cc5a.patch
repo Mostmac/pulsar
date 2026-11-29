@@ -1,0 +1,196 @@
+diff --git a/satellite/crates/pulsar-audio/src/frontend.rs b/satellite/crates/pulsar-audio/src/frontend.rs
+index 06fb82b..7acc934 100644
+--- a/satellite/crates/pulsar-audio/src/frontend.rs
++++ b/satellite/crates/pulsar-audio/src/frontend.rs
+@@ -928,6 +928,20 @@ fn update_spotter_epoch(
+     }
+ }
+ 
++fn wake_diagnostics_enabled(global: Option<&str>, individual: Option<&str>) -> bool {
++    global != Some("0") && individual != Some("0")
++}
++
++#[cfg(test)]
++#[test]
++fn wake_diagnostics_default_on_and_global_off_overrides_individual_flags() {
++    assert!(wake_diagnostics_enabled(None, None));
++    assert!(wake_diagnostics_enabled(Some("1"), Some("1")));
++    assert!(!wake_diagnostics_enabled(Some("1"), Some("0")));
++    assert!(!wake_diagnostics_enabled(Some("0"), None));
++    assert!(!wake_diagnostics_enabled(Some("0"), Some("1")));
++}
++
+ fn processing(
+     model: &'static Model,
+     mut eng: Engine,
+@@ -953,9 +967,21 @@ fn processing(
+     let mut spotter_epoch = None;
+     let mut gain_db = shared.mic_gain_db.load(Relaxed);
+     let mut gain = db_to_gain(gain_db);
+-    let wake_levels = crate::wake_levels::WakeLevels::from_env(model);
+-    let mut wake_corr = crate::wake_corr::WakeCorr::from_env(model);
+-    let mut wake_clean = crate::wake_clean::WakeClean::from_env(model);
++    let wake_diagnostics = std::env::var("PULSAR_WAKE_DIAGNOSTICS").ok();
++    let levels = std::env::var("PULSAR_WAKE_LEVELS").ok();
++    let corr = std::env::var("PULSAR_WAKE_CORR").ok();
++    let mut wake_clean = crate::wake_clean::WakeClean::from_env(
++        model,
++        wake_diagnostics_enabled(wake_diagnostics.as_deref(), None),
++    );
++    let wake_levels = crate::wake_levels::WakeLevels::for_model(
++        model,
++        wake_diagnostics_enabled(wake_diagnostics.as_deref(), levels.as_deref()),
++    );
++    let mut wake_corr = crate::wake_corr::WakeCorr::for_model(
++        model,
++        wake_diagnostics_enabled(wake_diagnostics.as_deref(), corr.as_deref()),
++    );
+ 
+     while shared.running() {
+         let pending = lock(&shared.pending_model).take();
+diff --git a/satellite/crates/pulsar-audio/src/wake_clean.rs b/satellite/crates/pulsar-audio/src/wake_clean.rs
+index bb17d0b..3c72fed 100644
+--- a/satellite/crates/pulsar-audio/src/wake_clean.rs
++++ b/satellite/crates/pulsar-audio/src/wake_clean.rs
+@@ -16,6 +16,7 @@ const MAX_GAIN: f32 = 1.0;
+ const EDGE: usize = 8;
+ 
+ pub(crate) struct WakeClean {
++    diagnostics: bool,
+     mark: i64,
+     dropped: u64,
+     history: [f32; LEN],
+@@ -94,18 +95,21 @@ fn stable(x: &[f32], y: &[f32], full: &Fit, min_ref: f32) -> bool {
+ }
+ 
+ impl WakeClean {
+-    pub(crate) fn from_env(model: &Model) -> Option<Self> {
++    pub(crate) fn from_env(model: &Model, diagnostics: bool) -> Option<Self> {
+         if model.codename != "station-midi"
+             || std::env::var("PULSAR_WAKE_CLEAN").as_deref() != Ok("1")
+         {
+             return None;
+         }
+-        log::info!("wake-clean: experimental causal residual cancellation enabled");
+-        Some(Self::new())
++        if diagnostics {
++            log::info!("wake-clean: experimental causal residual cancellation enabled");
++        }
++        Some(Self::new(diagnostics))
+     }
+ 
+-    fn new() -> Self {
++    fn new(diagnostics: bool) -> Self {
+         Self {
++            diagnostics,
+             mark: -1,
+             dropped: 0,
+             history: [0.0; LEN],
+@@ -207,13 +211,18 @@ impl WakeClean {
+         if !after.is_finite() || after >= before {
+             return y;
+         }
+-        log::info!(
+-            "wake-clean mark={mark} dt={}ms lag={:.2}ms rho={:+.3} gain={:+.4} ref_rms={:.1}dBFS before={:.1}dBFS after={:.1}dBFS",
+-            now - mark, f.lag as f32 / 16.0, f.rho, f.gain,
+-            20.0 * f.x_rms.max(1e-12).log10(),
+-            20.0 * before.max(1e-12).log10(),
+-            20.0 * after.max(1e-12).log10()
+-        );
++        if self.diagnostics {
++            log::info!(
++                "wake-clean mark={mark} dt={}ms lag={:.2}ms rho={:+.3} gain={:+.4} ref_rms={:.1}dBFS before={:.1}dBFS after={:.1}dBFS",
++                now - mark,
++                f.lag as f32 / 16.0,
++                f.rho,
++                f.gain,
++                20.0 * f.x_rms.max(1e-12).log10(),
++                20.0 * before.max(1e-12).log10(),
++                20.0 * after.max(1e-12).log10()
++            );
++        }
+         &self.cleaned
+     }
+ }
+@@ -241,16 +250,18 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn causal_delayed_echo_reduced_without_dropping_samples() {
++    fn wake_clean_diagnostics_off_keeps_causal_echo_reduction() {
+         let sig = signal(10 * N);
+         let delay = 1911;
+-        let mut c = WakeClean::new();
++        let mut c = WakeClean::new(false);
++        let mut verbose = WakeClean::new(true);
+         for k in 0..10 {
+             let i = k * N;
+             let r = refs(&sig[i..i + N]);
+             let y = (i..i + N).map(|j| if j >= delay { -0.25 * sig[j - delay] } else { 0.0 }).collect::<Vec<_>>();
+             let out = c.process(0, k as i64 * 32, 0, &r, &y);
+             assert_eq!(out.len(), N);
++            assert_eq!(out, verbose.process(0, k as i64 * 32, 0, &r, &y));
+             if k >= 5 { assert!(mean_rms(out).1 < mean_rms(&y).1 * 0.35); }
+         }
+     }
+@@ -260,7 +271,7 @@ mod tests {
+         let sig = signal(10 * N);
+         let speech = noise(10 * N, 77);
+         let delay = 1911;
+-        let mut c = WakeClean::new();
++        let mut c = WakeClean::new(true);
+         for k in 0..10 {
+             let i = k * N;
+             let r = refs(&sig[i..i + N]);
+@@ -279,7 +290,7 @@ mod tests {
+     fn dominant_unrelated_near_end_unchanged() {
+         let sig = signal(8 * N);
+         let speech = noise(8 * N, 77);
+-        let mut c = WakeClean::new();
++        let mut c = WakeClean::new(true);
+         for k in 0..8 {
+             let i = k * N;
+             let r = refs(&sig[i..i + N]);
+@@ -290,7 +301,7 @@ mod tests {
+ 
+     #[test]
+     fn no_cue_silent_reference_or_expired_window_unchanged() {
+-        let mut c = WakeClean::new();
++        let mut c = WakeClean::new(true);
+         let y = noise(N, 41);
+         let r = refs(&y);
+         assert_eq!(c.process(-1, 0, 0, &r, &y), y.as_slice());
+diff --git a/satellite/crates/pulsar-audio/src/wake_corr.rs b/satellite/crates/pulsar-audio/src/wake_corr.rs
+index 61d11ca..e3e24ca 100644
+--- a/satellite/crates/pulsar-audio/src/wake_corr.rs
++++ b/satellite/crates/pulsar-audio/src/wake_corr.rs
+@@ -62,10 +62,8 @@ pub(crate) struct WakeCorr {
+ }
+ 
+ impl WakeCorr {
+-    pub(crate) fn from_env(model: &Model) -> Option<Self> {
+-        if model.codename != "station-midi"
+-            || std::env::var("PULSAR_WAKE_CORR").as_deref() != Ok("1")
+-        {
++    pub(crate) fn for_model(model: &Model, diagnostics: bool) -> Option<Self> {
++        if !diagnostics || model.codename != "station-midi" {
+             return None;
+         }
+         let (tx, rx) = sync_channel::<Capture>(1);
+diff --git a/satellite/crates/pulsar-audio/src/wake_levels.rs b/satellite/crates/pulsar-audio/src/wake_levels.rs
+index 586e100..d355e0c 100644
+--- a/satellite/crates/pulsar-audio/src/wake_levels.rs
++++ b/satellite/crates/pulsar-audio/src/wake_levels.rs
+@@ -77,10 +77,8 @@ fn measure(
+ pub(crate) struct WakeLevels(SyncSender<Block>);
+ 
+ impl WakeLevels {
+-    pub(crate) fn from_env(model: &Model) -> Option<Self> {
+-        if model.codename != "station-midi"
+-            || std::env::var("PULSAR_WAKE_LEVELS").as_deref() != Ok("1")
+-        {
++    pub(crate) fn for_model(model: &Model, diagnostics: bool) -> Option<Self> {
++        if !diagnostics || model.codename != "station-midi" {
+             return None;
+         }
+         let (tx, rx) = sync_channel::<Block>(128);
